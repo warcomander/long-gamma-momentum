@@ -188,8 +188,10 @@ def crypto_momentum() -> tuple[float, dict[str, float]]:
 
 def deribit_atm(base: str, spot: float, call: bool) -> tuple[str, float, float]:
     """Nearest-strike listed Deribit USDC option: (symbol, bid, ask)."""
+    # USDC-settled options list under currency=USDC, not currency=BTC/ETH
+    # (those return the inverse contracts) — measured live 27 Dec 2026.
     doc = http_json("https://www.deribit.com/api/v2/public/get_instruments"
-                    f"?currency={base}&kind=option&expired=false")
+                    "?currency=USDC&kind=option&expired=false")
     suffix = "-C" if call else "-P"
     prefix = f"{base}_USDC-{CRYPTO_EXPIRY}-"
     cands = []
@@ -197,7 +199,7 @@ def deribit_atm(base: str, spot: float, call: bool) -> tuple[str, float, float]:
         name = ins.get("instrument_name", "")
         if name.startswith(prefix) and name.endswith(suffix):
             try:
-                strike = float(name[len(prefix):-2])
+                strike = float(name[len(prefix):-2].replace("d", "."))
             except ValueError:
                 continue
             cands.append((abs(strike - spot), name))
