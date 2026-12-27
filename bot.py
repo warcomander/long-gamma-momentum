@@ -186,12 +186,24 @@ def crypto_momentum() -> tuple[float, dict[str, float]]:
     return sum(rets) / len(rets), spots
 
 
+_INSTRUMENTS_CACHE: list[dict] = []
+
+
+def deribit_instruments() -> list[dict]:
+    """Listed Deribit USDC options, cached: the full list is rate-limited
+    (HTTP 429 on a second fetch inside a minute, measured 27 Dec 2026)."""
+    if not _INSTRUMENTS_CACHE:
+        # USDC-settled options list under currency=USDC, not currency=BTC/ETH
+        # (those return the inverse contracts) — measured live 27 Dec 2026.
+        doc = http_json("https://www.deribit.com/api/v2/public/get_instruments"
+                        "?currency=USDC&kind=option&expired=false")
+        _INSTRUMENTS_CACHE.extend(doc.get("result", []))
+    return _INSTRUMENTS_CACHE
+
+
 def deribit_atm(base: str, spot: float, call: bool) -> tuple[str, float, float]:
     """Nearest-strike listed Deribit USDC option: (symbol, bid, ask)."""
-    # USDC-settled options list under currency=USDC, not currency=BTC/ETH
-    # (those return the inverse contracts) — measured live 27 Dec 2026.
-    doc = http_json("https://www.deribit.com/api/v2/public/get_instruments"
-                    "?currency=USDC&kind=option&expired=false")
+    doc = {"result": deribit_instruments()}
     suffix = "-C" if call else "-P"
     prefix = f"{base}_USDC-{CRYPTO_EXPIRY}-"
     cands = []
@@ -206,8 +218,16 @@ def deribit_atm(base: str, spot: float, call: bool) -> tuple[str, float, float]:
     if not cands:
         raise RuntimeError(f"no Deribit {prefix}*{suffix} listed")
     symbol = min(cands)[1]
-    tick = http_json("https://www.deribit.com/api/v2/public/ticker"
-                     f"?instrument_name={symbol}").get("result", {})
+    tick = {}
+    for attempt in range(4):
+        try:
+            tick = http_json("https://www.deribit.com/api/v2/public/ticker"
+                             f"?instrument_name={symbol}").get("result", {})
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 3:
+                raise
+            time.sleep(10 * (attempt + 1))
     bid, ask = float(tick.get("best_bid_price") or 0), float(tick.get("best_ask_price") or 0)
     if bid <= 0 or ask <= 0:
         raise RuntimeError(f"no Deribit quote for {symbol}")
@@ -359,8 +379,11 @@ class Bot:
                  positions=len(self.open_positions(sleeve)))
 
     def enter_crypto(self, direction: int, scale: float, equity: float,
-                     spots: dict[str, float]) -> None:
+                     spots: dict[str, float],
+                     bases: list[str] | None = None) -> None:
         for base, alloc in CRYPTO_ALLOC.items():
+            if bases is not None and base not in bases:
+                continue
             try:
                 symbol, bid, ask = deribit_atm(base, spots[base], direction > 0)
             except Exception as exc:
@@ -459,6 +482,15 @@ class Bot:
         crypto_positions = [p for p in positions if self.sleeve_of(p["symbol"]) == "crypto"]
         reeval_key = f"{ny_date}-{now.hour // 4}"
         if crypto_positions and self.state["last_reeval"] == reeval_key:
+            # Top up a sleeve leg that failed to enter (e.g. Deribit 429):
+            # a held direction with a missing base re-enters that base only.
+            held = {p["symbol"].split("_")[0] for p in crypto_positions}
+            missing = [b for b in CRYPTO_ALLOC if b not in held]
+            if missing and self.state["crypto_dir"] != 0:
+                self.log("crypto_topup", missing=missing)
+                _, spots = crypto_momentum()
+                self.enter_crypto(self.state["crypto_dir"], scale, equity,
+                                  spots, bases=missing)
             return
         self.state["last_reeval"] = reeval_key
         momentum, spots = crypto_momentum()
