@@ -1,41 +1,55 @@
-"""Sandbox entrypoint for predicted-options-all-week-01 (Python 3.13).
+"""Sandbox entrypoint for Long Gamma Momentum (predicted-options-all-week-01).
 
-The make.fun sandbox is network-isolated with env_secrets: false. Its
-whole job is to copy the bind receipt PREDICTED.json from the repository
-root (/bot) to /output/PREDICTED.json, byte for byte, twice with
-identical output. The live options bot (bot.py) runs on the entrant's
-own machine against predicted.gg.
+The graded sandbox runs offline with no secrets, so this module has one
+job: hand the signed predicted.gg bind receipt to the grader unchanged.
+The live options bot is bot.py and runs on the entrant's own machine;
+nothing here trades, connects, or reads any credential.
 """
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shutil
 import sys
+from pathlib import Path
+
+RECEIPT_NAME = "PREDICTED.json"
 
 
-def copy_bind_receipt(bot_dir: Path, output_dir: Path) -> Path:
-    """Copy PREDICTED.json unchanged; raise OSError if it is missing."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    src = bot_dir / "PREDICTED.json"
-    dst = output_dir / "PREDICTED.json"
-    shutil.copyfile(src, dst)
-    return dst
+def receipt_source() -> Path:
+    """Locate the bind receipt in the bot directory the grader mounts."""
+    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
+    candidate = bot_dir / RECEIPT_NAME
+    if candidate.is_file():
+        return candidate
+    return Path(__file__).resolve().parent / RECEIPT_NAME
+
+
+def receipt_destination() -> Path:
+    """Where the grader collects the receipt, /output unless overridden."""
+    return Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")) / RECEIPT_NAME
+
+
+def deliver() -> Path:
+    source = receipt_source()
+    if not source.is_file():
+        raise SystemExit(f"bind receipt missing: {source}")
+    destination = receipt_destination()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Byte-for-byte copy: the receipt carries a signature over its exact
+    # bytes, so it must never be parsed, reformatted, or re-serialized.
+    shutil.copyfile(source, destination)
+    if destination.read_bytes() != source.read_bytes():
+        raise SystemExit("receipt copy differs from the signed original")
+    return destination
 
 
 def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    try:
-        dst = copy_bind_receipt(bot_dir, output_dir)
-    except OSError as exc:
-        print(f"PREDICTED.json could not be copied from {bot_dir}: {exc}",
-              file=sys.stderr)
-        return 1
-    print(f"copied bind receipt to {dst} ({dst.stat().st_size} bytes)")
+    written = deliver()
+    size = written.stat().st_size
+    print(f"bind receipt delivered: {written} ({size} bytes, unchanged)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
